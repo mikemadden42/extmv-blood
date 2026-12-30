@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or PR cancels the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # POSIX-only (raw std.os.Libc calls, renameat2/renamex_np): no Windows.
+        # ubuntu also runs the /dev/full and non-UTF-8 name cases macOS skips,
+        # and the renameat2 path; /dev/shm is its second filesystem.
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_VERSION: 0.0.27
+      EXTMV_HEAVY_TESTS: 1
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        run: |
+          case "$(uname -sm)" in
+            "Darwin arm64") host=macos-arm64 ;;
+            "Linux x86_64") host=linux-x86_64 ;;
+          esac
+          archive=blood-$BLOOD_VERSION-$host.tar.gz
+          url=https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION
+          mkdir "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/blood"
+          curl -fsSLO "$url/$archive" -fsSLO "$url/SHA256SUMS.txt"
+          grep "  $archive\$" SHA256SUMS.txt | shasum -a 256 -c -
+          tar -xzf "$archive"
+          echo "$PWD" >> "$GITHUB_PATH"
+      - run: blood --version
+      # macOS runners have no second filesystem, so the cross-filesystem
+      # cases would skip. An exFAT RAM disk provides one and also exercises
+      # the check-then-rename fallback (no RENAME_EXCL, no hard links).
+      - name: Create exFAT RAM disk
+        if: runner.os == 'macOS'
+        run: |
+          dev=$(hdiutil attach -nomount ram://2457600 | awk '{print $1}')
+          diskutil erasevolume ExFAT EXTMVT "$dev"
+          echo "EXTMV_OTHERFS=/Volumes/EXTMVT" >> "$GITHUB_ENV"
+      - run: make check
+      - run: make test

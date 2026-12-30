@@ -1,0 +1,562 @@
+/// extmv: move each regular file in a directory into `<dest_base>/<ext>/`.
+///
+/// Blood port of the Rust `extmv` (itself a port of the C `vacuum`); docs/spec.md is the
+/// contract. Names, paths and argv are raw bytes throughout (spec §5.1): argv comes from
+/// `std.os.args_bytes`, names from a `std.os.DirCursor`, and nothing is decoded as UTF-8.
+///
+/// The move never replaces an existing destination: `renameat2(RENAME_NOREPLACE)` on Linux,
+/// `renamex_np(RENAME_EXCL)` on macOS, `link` + `unlink` where those are unsupported, and
+/// check-then-rename only where hard links are missing too (exFAT/FAT on macOS). Across
+/// filesystems it copies through a hidden temporary file (spec §3.6).
+namespace extmv
+
+const USAGE: str = """
+    Usage: extmv [source_dir] [dest_base]
+
+    Organize regular files in source_dir into
+    <dest_base>/<extension>/ subdirectories.
+
+      source_dir   directory to scan        (default ".")
+      dest_base    base for extension dirs  (default "Documents")
+
+    Options:
+      -h, --help   show this help and exit
+
+    """
+
+// Failure reasons of our own, carried in `std.os.Errno` beside real errno values (which are
+// all positive) so every step fails with one type. `reason` gives their text.
+const SOURCE_CHANGED: i32 = -1
+const NO_TEMP_NAME: i32 = -2
+
+// Values std does not name. Both are the same on Linux and macOS.
+const W_OK: i32 = 2
+const EMLINK: i32 = 31
+
+/// `EOPNOTSUPP`, which std does not name: the same as `ENOTSUP` on Linux, not on macOS.
+priv fn eopnotsupp() -> i32 {
+    if std.os.target() is .MacOs { 102 } else { std.os.ENOTSUP }
+}
+
+const S_IFMT: u16 = 0xF000
+const S_IFREG: u16 = 0x8000
+const S_IFDIR: u16 = 0x4000
+
+/// The calls std only offers with `str` paths (or not at all), declared here over raw,
+/// NUL-terminated bytes so non-UTF-8 names work. `renameat2` goes through `syscall(2)`, as std
+/// does, so older glibc and musl work too.
+priv shareable extern service Sys {
+    @target(os: "linux") fn renameat2(nr: i64, ...olddirfd: i64, @ptr oldpath: [u8], newdirfd: i64, @ptr newpath: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    @target(os: "macos") fn renamex_np(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renamex_np"
+    fn faccessat(dirfd: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat"
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+}
+
+/// What `parse_args` decided.
+priv enum Cli {
+    Help
+    Run { source: std.bytes.Bytes, dest_base: std.bytes.Bytes }
+    /// A usage error; the message without the `extmv: ` prefix.
+    Usage(std.bytes.Bytes)
+}
+
+/// Whether `a` is exactly the bytes of `s`.
+priv fn is(a: [u8], s: str) -> bool {
+    std.bytes.cmp(a, s) is .Equal
+}
+
+priv fn bytes_of(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+priv fn usage_error(msg: str) -> Cli {
+    .Usage(bytes_of(std.bytes.of_str(msg)))
+}
+
+/// Parses argv per spec §2.1: the first decisive argument wins.
+priv fn parse_args(args: Vec<std.bytes.Bytes>) -> Cli {
+    let source = bytes_of(std.bytes.of_str("."))
+    let dest_base = bytes_of(std.bytes.of_str("Documents"))
+    let count: u64 = 0
+    let options_done = false
+    for arg in args {
+        let a = arg.view_of()
+        if !options_done {
+            if is(a, "-h") || is(a, "--help") { return .Help }
+            if is(a, "--") {
+                options_done = true
+                continue
+            }
+            if a.len() > 1 && a[0] == '-' {
+                let msg = bytes_of(std.bytes.of_str("unknown option '"))
+                msg.push_bytes(a)
+                msg.push_byte('\'')
+                return .Usage(msg)
+            }
+        }
+        if count == 2 { return usage_error("too many arguments") }
+        // join("", x) would yield "/x" and scatter files across the root.
+        if a.len() == 0 { return usage_error("empty path argument") }
+        if count == 0 { source = bytes_of(a) } else { dest_base = bytes_of(a) }
+        count += 1
+    }
+    .Run { source, dest_base }
+}
+
+/// Where the extension of `name` starts: just past its last `.`. `.None` when there is no
+/// `.` or it is the last byte (spec §3.3). Case is preserved.
+priv fn ext_start(name: [u8]) -> Option<u64> {
+    loop (i: u64 = name.len()) {
+        if i == 0 { break .None }
+        if name[i - 1] == '.' {
+            break if i == name.len() { .None } else { .Some(i) }
+        }
+        continue(i - 1)
+    }
+}
+
+/// `a + b`, inserting a `/` unless `a` already ends with one (spec §3.4).
+priv fn join(a: [u8], b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(a.len() + 1 + b.len())
+    out.push_bytes(a)
+    if a.len() == 0 || a[a.len() - 1] != '/' { out.push_byte('/') }
+    out.push_bytes(b)
+    out
+}
+
+/// `p` with a NUL appended, for the calls in `Sys`. Refuses a path holding a NUL, which C
+/// would silently cut short.
+priv fn cpath(p: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
+    for c in p {
+        if c == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    }
+    let b = std.bytes.Bytes.with_capacity(p.len() + 1)
+    b.push_bytes(p)
+    b.push_byte(0)
+    b
+}
+
+/// The text for a failure: the OS's `strerror`, or one of our own reasons.
+priv fn reason(e: std.os.Errno) -> str {
+    if e.code == SOURCE_CHANGED { return "source changed during move" }
+    if e.code == NO_TEMP_NAME { return "no free temporary file name" }
+    e.message()
+}
+
+/// Writes one `extmv: ...` line to stderr. Failures are ignored: there is nowhere left to
+/// report them.
+priv fn report(parts: [[u8]]) needs { std.sys.Stdio } {
+    let msg = std.bytes.Bytes.new()
+    msg.push_str("extmv: ")
+    for p in parts { msg.push_bytes(p) }
+    msg.push_byte('\n')
+    let _ = try std.sys.Stdio.write_err_bytes(msg)
+}
+
+/// Stdout written a line at a time, so lines appear as files are processed and stay in order
+/// with stderr (spec §3.7). After the first failed write it stops writing, but the run goes
+/// on, so a closed pipe never leaves files half-organized.
+priv struct Out {
+    failed: bool = false
+}
+
+priv fn line(mut out: Out, parts: [[u8]]) needs { std.sys.Stdio } {
+    if out.failed { return }
+    let msg = std.bytes.Bytes.new()
+    for p in parts { msg.push_bytes(p) }
+    msg.push_byte('\n')
+    if (try std.sys.Stdio.write_out_no_sigpipe(msg)).is_err() { out.failed = true }
+}
+
+/// Every entry name of `dir`, sorted bytewise, read before anything moves (spec §3.1). Any
+/// error is reported and fatal.
+priv fn snapshot(dir: [u8]) -> Option<Vec<std.bytes.Bytes>> needs { std.os.Libc, std.sys.Stdio } {
+    let fd = match try std.os.DirFd.open_dir_bytes(dir) {
+        .Ok(d) => d,
+        .Err(e) => {
+            report([std.bytes.of_str("cannot open '"), dir, std.bytes.of_str("': "), std.bytes.of_str(reason(e))])
+            return .None
+        }
+    }
+    defer std.os.DirFd.close_quiet(move fd)
+
+    let names: Vec<std.bytes.Bytes> = []
+    let cur = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let next = match try std.os.DirCursor.next(mut cur, fd, mut buf, 32768) {
+            .Ok(n) => n,
+            .Err(e) => {
+                report([std.bytes.of_str("error reading '"), dir, std.bytes.of_str("': "), std.bytes.of_str(reason(e))])
+                return .None
+            }
+        }
+        let .Some(ent) = next else { break }
+        names.push(bytes_of(buf.view_of()[ent.name_off..ent.name_off + ent.name_len]))
+    }
+    names.sort_by { a, b => std.bytes.cmp(a, b) }
+    .Some(names)
+}
+
+priv fn is_type(st: std.sys.CStat, kind: u16) -> bool {
+    (std.sys.stat_mode(st) & S_IFMT) == kind
+}
+
+/// Whether `path`, followed, is a directory.
+priv fn is_dir(path: [u8]) -> bool needs { std.os.Libc } {
+    (try std.os.stat_bytes(path)) is .Ok(st) && is_type(st, S_IFDIR)
+}
+
+/// `mkdir -p dir` with mode 0777 (before umask). An existing directory, or a symlink to one,
+/// is fine.
+priv fn make_dirs(dir: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let first = try std.os.mkdir_bytes(dir, 0o777)
+    let .Err(e) = first else { return }
+    if is_dir(dir) { return }
+    if e.code != std.os.ENOENT { fail e }
+    let .Some(len) = parent_len(dir) else { fail e }
+    make_dirs(dir[..len])?
+    if (try std.os.mkdir_bytes(dir, 0o777)) is .Err(again) {
+        // Another process may have made it in the meantime.
+        if !is_dir(dir) { fail again }
+    }
+}
+
+/// The length of the directory part of `p`: everything before its last component, without
+/// trailing slashes. `.None` when there is none (no `/` before the last component, or only
+/// the root).
+priv fn parent_len(p: [u8]) -> Option<u64> {
+    let end = strip_slashes(p, p.len())
+    let slash: Option<u64> = loop (i: u64 = end) {
+        if i == 0 { break .None }
+        if p[i - 1] == '/' { break .Some(i - 1) }
+        continue(i - 1)
+    }
+    let .Some(s) = slash else { return .None }
+    let cut = strip_slashes(p, s)
+    if cut == 0 { .None } else { .Some(cut) }
+}
+
+/// The length of `p[..end]` without its trailing slashes.
+priv fn strip_slashes(p: [u8], end: u64) -> u64 {
+    loop (i: u64 = end) {
+        if i == 0 || p[i - 1] != '/' { break i }
+        continue(i - 1)
+    }
+}
+
+/// Handles one directory entry (spec §3.2, §3.5). Returns false if it should mark the run
+/// failed.
+priv fn process(name: [u8], source: [u8], dest_base: [u8], mut out: Out) -> bool needs { std.os.Libc, std.sys.Stdio, Sys } {
+    if name.len() == 0 || name[0] == '.' { return true }
+
+    let src_path = join(source, name)
+    let .Ok(st) = try std.os.lstat_bytes(src_path) else { return true }
+    if !is_type(st, S_IFREG) { return true }
+
+    let .Some(at) = ext_start(name) else { return true }
+    let dest_dir = join(dest_base, name[at..])
+    let dest_path = join(dest_dir, name)
+
+    if (try make_dirs(dest_dir)) is .Err(e) {
+        report([std.bytes.of_str("cannot create '"), dest_dir, std.bytes.of_str("': "), std.bytes.of_str(reason(e))])
+        return false
+    }
+
+    if (try std.os.lstat_bytes(dest_path)) is .Err(e) {
+        if e.code != std.os.ENOENT {
+            report([std.bytes.of_str("cannot access '"), dest_path, std.bytes.of_str("': "), std.bytes.of_str(reason(e))])
+            return false
+        }
+    } else {
+        exists(mut out, name, dest_dir)
+        return true
+    }
+
+    if (try move_file(src_path, dest_path, source, dest_dir)) is .Err(e) {
+        // Lost a race with something that created dest_path after the check.
+        if e.code == std.os.EEXIST {
+            exists(mut out, name, dest_dir)
+            return true
+        }
+        report([std.bytes.of_str("cannot move '"), src_path, std.bytes.of_str("' to '"), dest_path, std.bytes.of_str("': "), std.bytes.of_str(reason(e))])
+        return false
+    }
+    line(mut out, [std.bytes.of_str("Moved "), name, std.bytes.of_str(" to "), dest_dir])
+    true
+}
+
+priv fn exists(mut out: Out, name: [u8], dest_dir: [u8]) needs { std.sys.Stdio } {
+    line(mut out, [std.bytes.of_str("File "), name, std.bytes.of_str(" already exists in "), dest_dir])
+}
+
+/// Moves `src` (in directory `src_dir`) to `dst` (in `dst_dir`) without ever replacing an
+/// existing `dst`. Fails with `EEXIST` if `dst` appeared.
+priv fn move_file(src: [u8], dst: [u8], src_dir: [u8], dst_dir: [u8]) needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    let .Err(e) = try rename_noclobber(src, dst) else { return }
+    if e.code != std.os.EXDEV { fail e }
+    // Linux reports EXDEV before checking permissions, so a source that can't be deleted
+    // would otherwise be copied in full only for the copy to be undone.
+    check_removable(src, src_dir)?
+    copy_then_delete(src, dst, dst_dir)?
+}
+
+/// Best-effort early check that `src` could be unlinked: `dir` must be writable and
+/// searchable, and if it is sticky we must own the file or the directory (or be root).
+/// `copy_then_delete` copes if this is wrong.
+priv fn check_removable(src: [u8], dir: [u8]) needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    let c = cpath(dir)?
+    let _ = Sys.faccessat(std.os.AT_FDCWD, c, W_OK | std.os.X_OK, std.os.AT_EACCESS)?
+    let dir_st = std.os.stat_bytes(dir)?
+    if (std.sys.stat_mode(dir_st) & 0o1000) != 0 {
+        let euid = std.os.current_euid() ?? 0
+        if euid != 0 && euid != std.sys.stat_uid(dir_st) && euid != std.sys.stat_uid(std.os.lstat_bytes(src)?) {
+            fail std.os.Errno { code: std.os.EPERM }
+        }
+    }
+}
+
+/// Same-filesystem rename that fails with `EEXIST` rather than replacing `dst`.
+priv fn rename_noclobber(src: [u8], dst: [u8]) needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    let .Err(e) = try rename_noreplace(src, dst) else { return }
+    // The filesystem (or OS) can't do a no-clobber rename.
+    if !is_unsupported(e.code) { fail e }
+    link_then_unlink(src, dst)?
+}
+
+/// Whether `code` says the call isn't supported here, as opposed to failing.
+priv fn is_unsupported(code: i32) -> bool {
+    // ENOTSUP and EOPNOTSUPP are the same value on Linux but not on macOS.
+    code == std.os.EINVAL || code == std.os.ENOSYS || code == std.os.ENOTSUP || code == eopnotsupp()
+}
+
+priv fn rename_noreplace(src: [u8], dst: [u8]) needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    let from = cpath(src)?
+    let to = cpath(dst)?
+    if std.os.target() is .Linux {
+        let nr: i64 = match std.os.host_arch_raw() {
+            .Some(.Aarch64) => 276,
+            .Some(.X86_64) => 316,
+            _ => fail std.os.Errno { code: std.os.ENOSYS },
+        }
+        let at = std.os.AT_FDCWD.to_i64()
+        let _ = Sys.renameat2(nr, at, from, at, to, std.os.RENAME_NOREPLACE.to_i64())?
+    } else if std.os.target() is .MacOs {
+        let _ = Sys.renamex_np(from, to, std.os.RENAME_EXCL)?
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Portable no-clobber move: `link` fails with `EEXIST` atomically. On a filesystem without
+/// hard links this degrades to `rename_checked`.
+priv fn link_then_unlink(src: [u8], dst: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if (try std.os.link_bytes(src, dst)) is .Err(e) {
+        if !lacks_hard_links(e.code) { fail e }
+        rename_checked(src, dst)?
+        return
+    }
+    if (try std.os.unlink_bytes(src)) is .Err(e) {
+        // dst is the same inode as src, so dropping it loses nothing.
+        std.os.unlink_bytes_quiet(dst)
+        fail e
+    }
+}
+
+/// `link` failing because the filesystem can't (or won't) add a link, as opposed to `dst`
+/// existing. Linux vfat says `EPERM`; macOS exFAT/FAT say `ENOTSUP`.
+priv fn lacks_hard_links(code: i32) -> bool {
+    code == std.os.EPERM || code == EMLINK || code == std.os.ENOTSUP || code == eopnotsupp()
+}
+
+/// Last resort where neither a no-clobber rename nor hard links exist (exFAT and FAT on
+/// macOS): check, then plain `rename`. A file created at `dst` between the two is
+/// overwritten; this filesystem offers nothing better, and refusing would make extmv
+/// unusable on most removable drives.
+priv fn rename_checked(src: [u8], dst: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if (try std.os.lstat_bytes(dst)) is .Err(e) {
+        if e.code != std.os.ENOENT { fail e }
+    } else {
+        fail std.os.Errno { code: std.os.EEXIST }
+    }
+    std.os.rename_bytes(src, dst)?
+}
+
+priv fn same_file(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+/// Whether `path` (not followed) still names the file `want` describes.
+priv fn still(path: [u8], want: std.sys.CStat) -> bool needs { std.os.Libc } {
+    (try std.os.lstat_bytes(path)) is .Ok(st) && same_file(st, want)
+}
+
+/// Cross-filesystem move (spec §3.6). The copy is written to a hidden temporary file in
+/// `dir` (the directory of `dst`), fsynced, renamed (no-clobber) into place, and the
+/// directory fsynced before the source is deleted. So `dst` only ever appears complete and
+/// durable: an interrupted run leaves at most a stray `.extmv-*` file, never a truncated file
+/// under the real name. Any failure leaves the source intact and no `dst`, except when the
+/// source path no longer names the file that was copied: then the copy is kept, as it may be
+/// the only one.
+priv fn copy_then_delete(src: [u8], dst: [u8], dir: [u8]) needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    // The entry was a regular file when checked, but may have been swapped since. Don't
+    // follow a symlink and don't block on a FIFO.
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let opened = try std.os.open_bytes(src, flags, 0)
+    let input = match move opened {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            if e.code == std.os.ELOOP { fail std.os.Errno { code: SOURCE_CHANGED } }
+            fail e
+        }
+    }
+    let got = try copy_from(input, dst, dir)
+    close_quiet(move input)
+    let (meta, placed) = got?
+
+    // Make the new directory entry durable before the source goes away; otherwise a crash
+    // could lose the file on both filesystems.
+    if (try sync_dir(dir)) is .Err(e) {
+        if still(dst, placed) { std.os.unlink_bytes_quiet(dst) }
+        fail e
+    }
+
+    // Only delete src if it still names the file that was copied; otherwise keep both.
+    // (Narrows, but can't close, the window: there is no "unlink if inode matches".)
+    let now = std.os.lstat_bytes(src)?
+    if !same_file(now, meta) { fail std.os.Errno { code: SOURCE_CHANGED } }
+    if (try std.os.unlink_bytes(src)) is .Err(e) {
+        // The source survived, so the copy is redundant: undo it so the failed move changes
+        // nothing -- but only while both paths still name the files involved.
+        if still(src, meta) && still(dst, placed) { std.os.unlink_bytes_quiet(dst) }
+        fail e
+    }
+}
+
+priv fn close_quiet(move fd: std.os.Fd) needs { std.os.Libc } {
+    let _ = try std.os.close(move fd)
+}
+
+/// Copies open `input` to a new temporary file in `dir` and renames it to `dst`. Returns the
+/// stat of the source and of the placed file. Removes the temporary file on failure.
+priv fn copy_from(input: std.os.Fd, dst: [u8], dir: [u8]) -> (std.sys.CStat, std.sys.CStat) needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    let meta = input.fstat()?
+    if !is_type(meta, S_IFREG) { fail std.os.Errno { code: SOURCE_CHANGED } }
+    let (tmp, output) = create_temp(dir)?
+    let filled = try fill(input, output, meta)
+    // Close explicitly so the error is seen; a failed close fails the copy.
+    let closed = try std.os.close(move output)
+    let placed = match filled {
+        .Ok(st) => st,
+        .Err(e) => {
+            std.os.unlink_bytes_quiet(tmp)
+            fail e
+        }
+    }
+    if closed is .Err(e) {
+        std.os.unlink_bytes_quiet(tmp)
+        fail e
+    }
+    if (try rename_noclobber(tmp, dst)) is .Err(e) {
+        std.os.unlink_bytes_quiet(tmp)
+        fail e
+    }
+    (meta, placed)
+}
+
+/// Exclusively creates a hidden temporary file in `dir`. The name doesn't embed the file's
+/// own name, which could push it past `NAME_MAX`.
+priv fn create_temp(dir: [u8]) -> (std.bytes.Bytes, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    let pid = std.os.current_pid()
+    loop (n: u64 = 0) {
+        let tmp = join(dir, std.bytes.of_str(".extmv-${pid}-${n}.tmp"))
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+        let opened = try std.os.open_bytes(tmp, flags, 0o600)
+        match move opened {
+            .Ok(fd) => break (tmp, fd),
+            .Err(e) => {
+                // A stray from an earlier, interrupted run with the same pid.
+                if e.code != std.os.EEXIST { fail e }
+                // Not EEXIST: that would read as a dst collision.
+                if n == 100 { fail std.os.Errno { code: NO_TEMP_NAME } }
+                continue(n + 1)
+            }
+        }
+    }
+}
+
+/// fsyncs directory `dir`. Filesystems that can't sync directories (some FUSE or network
+/// ones) are tolerated: there is nothing more to be done there.
+priv fn sync_dir(dir: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.DirFd.open_dir_bytes(dir)?
+    let r = try std.os.DirFd.sync(fd)
+    std.os.DirFd.close_quiet(move fd)
+    if r is .Err(e) && !is_unsupported(e.code) { fail e }
+}
+
+/// Fills `output` from `input`: exact permission bits (setuid/setgid/sticky dropped, umask
+/// ignored), all bytes, timestamps (best effort), then a full fsync. Returns the stat of
+/// `output`.
+priv fn fill(input: std.os.Fd, output: std.os.Fd, meta: std.sys.CStat) -> std.sys.CStat needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    let placed = output.fstat()?
+    let raw = output.borrow().raw_fd()
+    std.os.fchmod(raw, std.sys.stat_mode(meta).to_u32() & 0o777)?
+    let buf: Vec<u8> = Vec.filled(1 << 17, 0)
+    loop {
+        let n = input.read(mut buf.slice_mut(0, buf.len()))?
+        if n == 0 { break }
+        std.os.write_all(output, buf.view_of()[..n])?
+    }
+    // Timestamps are best-effort; failing to set them is not worth failing (and undoing) the
+    // move.
+    let times = std.os.FileTimes { access: std.sys.stat_atime(meta), modified: std.sys.stat_mtime(meta) }
+    let _ = try std.os.futimens(raw, times)
+    sync_file(raw)?
+    placed
+}
+
+/// Flushes a file to stable storage: `F_FULLFSYNC` on macOS (as Rust's `sync_all` does),
+/// falling back to `fsync` where the filesystem has none; plain `fsync` elsewhere.
+priv fn sync_file(raw: i32) needs { std.os.Libc, Sys } fails { std.os.Errno } {
+    if std.os.target() is .MacOs {
+        if (try std.os.Libc.fcntl(raw, std.os.F_FULLFSYNC, 0)) is .Ok(_) { return }
+    }
+    let _ = Sys.fsync(raw)?
+}
+
+priv fn run(source: [u8], dest_base: [u8]) -> bool needs { std.os.Libc, std.sys.Stdio, Sys } {
+    let .Some(names) = snapshot(source) else { return false }
+    let out = Out {}
+    let ok = true
+    for name in names {
+        if !process(name, source, dest_base, mut out) { ok = false }
+    }
+    if out.failed {
+        report([std.bytes.of_str("error writing to stdout")])
+        ok = false
+    }
+    ok
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    match parse_args(std.os.args_bytes()) {
+        .Help => {
+            if (try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(USAGE))).is_err() {
+                report([std.bytes.of_str("error writing to stdout")])
+                return 1
+            }
+            0
+        }
+        .Usage(msg) => {
+            report([msg])
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(USAGE))
+            1
+        }
+        .Run { source, dest_base } => {
+            let ok = provide { Sys } { run(source, dest_base) }
+            if ok { 0 } else { 1 }
+        }
+    }
+}

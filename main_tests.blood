@@ -1,0 +1,318 @@
+// Unit tests for what tests/run.sh can't reach (spec §7.3): argument parsing, the extension
+// and join rules, and the move fallbacks called directly, including races and file types the
+// shell can't arrange reliably.
+namespace extmv
+
+/// The libc calls only these tests need, to arrange modes, umask and a FIFO.
+priv shareable extern service TestSys {
+    fn chmod(@ptr path: [u8], mode: u16) -> i32 fails { std.os.Errno } = "chmod"
+    fn mkfifo(@ptr path: [u8], mode: u16) -> i32 fails { std.os.Errno } = "mkfifo"
+    fn umask(mode: u16) -> u16 = "umask"
+}
+
+/// `parse_args` on `args`, as text: `help`, `run <source> <dest_base>` or `usage <message>`.
+priv fn parsed(args: [str]) -> str {
+    let v: Vec<std.bytes.Bytes> = []
+    for a in args { v.push(bytes_of(std.bytes.of_str(a))) }
+    match parse_args(v) {
+        .Help => "help",
+        .Run { source, dest_base } => "run ${std.text.from_utf8_lossy(source)} ${std.text.from_utf8_lossy(dest_base)}",
+        .Usage(msg) => "usage ${std.text.from_utf8_lossy(msg)}",
+    }
+}
+
+priv fn ext_of(name: str) -> str {
+    let n = std.bytes.of_str(name)
+    let .Some(at) = ext_start(n) else { return "<none>" }
+    std.text.from_utf8_lossy(n[at..])
+}
+
+priv fn joined(a: str, b: str) -> str {
+    std.text.from_utf8_lossy(join(std.bytes.of_str(a), std.bytes.of_str(b)))
+}
+
+priv fn parent(p: str) -> str {
+    let b = std.bytes.of_str(p)
+    let .Some(n) = parent_len(b) else { return "<none>" }
+    std.text.from_utf8_lossy(b[..n])
+}
+
+/// The errno `f`'s failure carries, or 0 when it succeeds.
+priv fn code_of(r: Result<(), std.os.Errno>) -> i32 {
+    match r {
+        .Ok(()) => 0,
+        .Err(e) => e.code,
+    }
+}
+
+priv fn chmod(path: str, mode: u16) needs { TestSys } fails { std.os.Errno } {
+    let _ = TestSys.chmod(cpath(std.bytes.of_str(path))?, mode)?
+}
+
+priv fn mode_of(path: str) -> u16 needs { std.os.Libc } fails { std.os.Errno } {
+    std.sys.stat_mode(std.os.stat_bytes(std.bytes.of_str(path))?) & 0o7777
+}
+
+priv fn is_root() -> bool {
+    (std.os.current_euid() ?? 1) == 0
+}
+
+/// The sorted names in `dir`, joined by spaces.
+priv fn entries(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { names.push(e.name.clone()) }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+test "extension rule (spec §3.3)" {
+    assert ext_of("report.pdf") == "pdf"
+    assert ext_of("archive.tar.gz") == "gz"
+    assert ext_of("A.JPG") == "JPG"
+    assert ext_of("noext") == "<none>"
+    assert ext_of("foo.") == "<none>"
+    assert ext_of("a..") == "<none>"
+    assert ext_of(".hidden.txt") == "txt"
+    let raw: Vec<u8> = b"\xff.txt"
+    assert ext_start(raw) == .Some(2)
+}
+
+test "join rule (spec §3.4)" {
+    assert joined("Documents", "pdf") == "Documents/pdf"
+    assert joined("sorted/", "log") == "sorted/log"
+    assert joined("sorted//", "log") == "sorted//log"
+}
+
+test "parent of a path, for mkdir -p" {
+    assert parent("Documents/txt") == "Documents"
+    assert parent("sorted//log") == "sorted"
+    assert parent("a/b/") == "a"
+    assert parent("/x") == "<none>"
+    assert parent("x") == "<none>"
+}
+
+test "argument defaults" {
+    assert parsed([]) == "run . Documents"
+    assert parsed(["src"]) == "run src Documents"
+    assert parsed(["src", "out"]) == "run src out"
+    assert parsed(["-"]) == "run - Documents"
+}
+
+test "the first decisive argument wins" {
+    assert parsed(["-h", "a", "b", "c"]) == "help"
+    assert parsed(["a", "--help"]) == "help"
+    assert parsed(["a", "b", "c", "-h"]) == "usage too many arguments"
+    assert parsed(["--bogus", "-h"]) == "usage unknown option '--bogus'"
+}
+
+test "empty path arguments are rejected" {
+    assert parsed([".", ""]) == "usage empty path argument"
+    assert parsed(["", "x"]) == "usage empty path argument"
+}
+
+test "-- ends options" {
+    assert parsed(["--"]) == "run . Documents"
+    assert parsed(["--", "-dir"]) == "run -dir Documents"
+    assert parsed(["--", "-h"]) == "run -h Documents"
+    assert parsed(["--", "a", "b", "c"]) == "usage too many arguments"
+}
+
+test "link_then_unlink moves" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("extmv-link-ok")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (src, dst) = (t.join("a.txt")?, t.join("b.txt")?)
+        std.sys.write_text(src, "data")?
+        link_then_unlink(std.bytes.of_str(src), std.bytes.of_str(dst))?
+        assert !std.sys.Fs.exists(src)?
+        assert std.sys.Fs.read_text(dst)? == "data"
+    }
+}
+
+test "link_then_unlink never overwrites" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("extmv-link-exists")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (src, dst) = (t.join("a.txt")?, t.join("b.txt")?)
+        std.sys.write_text(src, "new")?
+        std.sys.write_text(dst, "keep")?
+        assert code_of(try link_then_unlink(std.bytes.of_str(src), std.bytes.of_str(dst))) == std.os.EEXIST
+        assert std.sys.Fs.read_text(src)? == "new"
+        assert std.sys.Fs.read_text(dst)? == "keep"
+    }
+}
+
+test "rename_checked moves" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("extmv-checked-ok")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (src, dst) = (t.join("a.txt")?, t.join("b.txt")?)
+        std.sys.write_text(src, "data")?
+        rename_checked(std.bytes.of_str(src), std.bytes.of_str(dst))?
+        assert !std.sys.Fs.exists(src)?
+        assert std.sys.Fs.read_text(dst)? == "data"
+    }
+}
+
+test "rename_checked never overwrites, even a dangling symlink" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("extmv-checked-exists")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (src, dst) = (t.join("a.txt")?, t.join("b.txt")?)
+        std.sys.write_text(src, "new")?
+        std.os.symlink("nowhere", dst)?
+        assert code_of(try rename_checked(std.bytes.of_str(src), std.bytes.of_str(dst))) == std.os.EEXIST
+        assert std.sys.Fs.read_text(src)? == "new"
+        assert is_type(std.os.lstat_bytes(std.bytes.of_str(dst))?, 0xA000)
+    }
+}
+
+test "temporary-name exhaustion is not reported as a collision" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("extmv-temp-full")?
+        defer std.test.TempDir.close_quiet(move t)
+        let pid = std.os.current_pid()
+        for n in 0..101u64 { std.sys.write_text(t.join(".extmv-${pid}-${n}.tmp")?, "")? }
+        let got = try create_temp(std.bytes.of_str(t.path()))
+        let code = match move got {
+            .Ok((_, fd)) => {
+                close_quiet(move fd)
+                0
+            }
+            .Err(e) => e.code,
+        }
+        assert code == NO_TEMP_NAME
+        assert reason(std.os.Errno { code }) == "no free temporary file name"
+    }
+}
+
+test "create_temp skips stale names" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.test.TempDir.with_prefix("extmv-temp-stale")?
+        defer std.test.TempDir.close_quiet(move t)
+        let stale = ".extmv-${std.os.current_pid()}-0.tmp"
+        std.sys.write_text(t.join(stale)?, "")?
+        let (tmp, fd) = create_temp(std.bytes.of_str(t.path()))?
+        close_quiet(move fd)
+        assert std.text.from_utf8_lossy(tmp) == t.join(".extmv-${std.os.current_pid()}-1.tmp")?
+    }
+}
+
+test "the copy sets the exact mode despite umask" {
+    provide { std.sys.Host, std.os.Libc, Sys, TestSys } {
+        let t = std.test.TempDir.with_prefix("extmv-copy-mode")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (src, dst) = (t.join("a.txt")?, t.join("b.txt")?)
+        std.sys.write_text(src, "data")?
+        // 0o4666: setuid must be dropped; group/other write must survive umask.
+        chmod(src, 0o4666)?
+        let old = TestSys.umask(0o022)
+        let r = try copy_then_delete(std.bytes.of_str(src), std.bytes.of_str(dst), std.bytes.of_str(t.path()))
+        let _ = TestSys.umask(old)
+        assert code_of(r) == 0
+        assert !std.sys.Fs.exists(src)?
+        assert std.sys.Fs.read_text(dst)? == "data"
+        assert mode_of(dst)? == 0o666
+    }
+}
+
+test "the copy leaves no temporary file" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let t = std.test.TempDir.with_prefix("extmv-copy-clean")?
+        defer std.test.TempDir.close_quiet(move t)
+        let out = t.join("out")?
+        std.os.mkdir_bytes(std.bytes.of_str(out), 0o777)?
+        let (src, dst) = (t.join("a.txt")?, t.join("out/a.txt")?)
+        std.sys.write_text(src, "data")?
+        copy_then_delete(std.bytes.of_str(src), std.bytes.of_str(dst), std.bytes.of_str(out))?
+        assert std.sys.Fs.read_text(dst)? == "data"
+        assert entries(out)? == "a.txt"
+    }
+}
+
+test "the copy never overwrites and cleans up" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let t = std.test.TempDir.with_prefix("extmv-copy-exists")?
+        defer std.test.TempDir.close_quiet(move t)
+        let out = t.join("out")?
+        std.os.mkdir_bytes(std.bytes.of_str(out), 0o777)?
+        let (src, dst) = (t.join("a.txt")?, t.join("out/a.txt")?)
+        std.sys.write_text(src, "new")?
+        std.sys.write_text(dst, "keep")?
+        let r = try copy_then_delete(std.bytes.of_str(src), std.bytes.of_str(dst), std.bytes.of_str(out))
+        assert code_of(r) == std.os.EEXIST
+        assert std.sys.Fs.read_text(src)? == "new"
+        assert std.sys.Fs.read_text(dst)? == "keep"
+        assert entries(out)? == "a.txt"
+    }
+}
+
+test "the copy is undone when the source can't be deleted" {
+    provide { std.sys.Host, std.os.Libc, Sys, TestSys } {
+        // Root can delete regardless of permissions.
+        if is_root() { return }
+        let t = std.test.TempDir.with_prefix("extmv-copy-undo")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (input, out) = (t.join("in")?, t.join("out")?)
+        std.os.mkdir_bytes(std.bytes.of_str(input), 0o777)?
+        std.os.mkdir_bytes(std.bytes.of_str(out), 0o777)?
+        let (src, dst) = (t.join("in/a.txt")?, t.join("out/a.txt")?)
+        std.sys.write_text(src, "data")?
+        chmod(input, 0o555)?
+        // Bypasses check_removable, so the copy happens and must be undone.
+        let r = try copy_then_delete(std.bytes.of_str(src), std.bytes.of_str(dst), std.bytes.of_str(out))
+        chmod(input, 0o755)?
+        assert code_of(r) == std.os.EACCES
+        assert std.sys.Fs.read_text(src)? == "data"
+        assert entries(out)? == ""
+    }
+}
+
+test "check_removable rejects a read-only directory" {
+    provide { std.sys.Host, std.os.Libc, Sys, TestSys } {
+        if is_root() { return }
+        let t = std.test.TempDir.with_prefix("extmv-removable")?
+        defer std.test.TempDir.close_quiet(move t)
+        let input = t.join("in")?
+        std.os.mkdir_bytes(std.bytes.of_str(input), 0o777)?
+        let src = t.join("in/a.txt")?
+        std.sys.write_text(src, "")?
+        assert code_of(try check_removable(std.bytes.of_str(src), std.bytes.of_str(input))) == 0
+        chmod(input, 0o555)?
+        let r = try check_removable(std.bytes.of_str(src), std.bytes.of_str(input))
+        chmod(input, 0o755)?
+        assert code_of(r) == std.os.EACCES
+    }
+}
+
+test "the copy refuses a symlink source" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let t = std.test.TempDir.with_prefix("extmv-copy-symlink")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (target, src, dst) = (t.join("target")?, t.join("a.txt")?, t.join("b.txt")?)
+        std.sys.write_text(target, "data")?
+        std.os.symlink(target, src)?
+        let r = try copy_then_delete(std.bytes.of_str(src), std.bytes.of_str(dst), std.bytes.of_str(t.path()))
+        assert code_of(r) == SOURCE_CHANGED
+        assert reason(std.os.Errno { code: SOURCE_CHANGED }) == "source changed during move"
+        assert is_type(std.os.lstat_bytes(std.bytes.of_str(src))?, 0xA000)
+        assert !std.sys.Fs.exists(dst)?
+    }
+}
+
+test "the copy refuses a FIFO source without blocking" {
+    provide { std.sys.Host, std.os.Libc, Sys, TestSys } {
+        let t = std.test.TempDir.with_prefix("extmv-copy-fifo")?
+        defer std.test.TempDir.close_quiet(move t)
+        let (src, dst) = (t.join("a.txt")?, t.join("b.txt")?)
+        let _ = TestSys.mkfifo(cpath(std.bytes.of_str(src))?, 0o600)?
+        let r = try copy_then_delete(std.bytes.of_str(src), std.bytes.of_str(dst), std.bytes.of_str(t.path()))
+        assert code_of(r) == SOURCE_CHANGED
+        assert std.sys.Fs.exists(src)?
+        assert !std.sys.Fs.exists(dst)?
+    }
+}
+
+test "reason gives the OS text for real errno values" {
+    assert reason(std.os.Errno { code: std.os.ENOENT }) == "No such file or directory"
+}

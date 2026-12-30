@@ -1,0 +1,8 @@
+Package {
+    name: "extmv"
+    version: "0.1.0"
+    entry: "extmv.main"
+    // std.os.Libc (raw-byte lstat, link, directory reads) and extmv.Sys (no-replace rename,
+    // faccessat, fsync) are raw C access; the tests add chmod, mkfifo and umask (TestSys).
+    ffi: Ffi { symbols: ["syscall", "renamex_np", "faccessat", "fsync", "chmod", "mkfifo", "umask"] }
+}
