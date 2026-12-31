@@ -25,7 +25,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     env:
-      BLOOD_VERSION: 0.0.27
+      BLOOD_VERSION: 0.0.28
       EXTMV_HEAVY_TESTS: 1
     steps:
       - uses: actions/checkout@v5

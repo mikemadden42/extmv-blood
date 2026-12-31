@@ -1,0 +1,4 @@
+{
+  "allow": ["silent_try_discard"],
+  "affine": ["extmv.Out"]
+}
